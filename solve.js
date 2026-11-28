@@ -11,22 +11,40 @@
 //     the old text; on a tie between a deletion and an insertion take
 //     the deletion; never step past either text's end; prune no edge
 //     diagonal; follow every run of equal lines as far as it goes. The
-//     search records one row per edit distance d (the furthest x on
-//     each diagonal after its snake) in a single flat Int32Array that
-//     grows as needed, then backtracks through those rows with the
-//     same tie-break to recover the one script the spec defines.
+//     forward search runs in WebAssembly (the WAT source lives beside
+//     this repo's build notes; the module below is its compiled form,
+//     base64), which records one row per edit distance d (the furthest
+//     x on each diagonal after its snake) in a single flat array and
+//     grows its own memory as rows need it. The backtrack through
+//     those rows, with the same tie-break, runs in JavaScript and
+//     recovers the one script the spec defines. If WebAssembly is ever
+//     unavailable, or its search reports it cannot run, a JavaScript
+//     forward search with the same rule takes over, so the answer
+//     never depends on which engine ran.
 //  4. Render the patch exactly as the spec states it (header line,
 //     hunks with 3 lines of context, runs at most 6 kept lines apart
 //     sharing a hunk, deletions before insertions, "%" after a line
 //     with no newline).
 //
 // Nothing is cached from one case to the next: every map, array and
-// buffer below is built fresh inside run().
+// buffer below is built fresh inside run(), and each case gets a fresh
+// WebAssembly instance with fresh memory.
 
 const KEEP = 0;
 const DEL = 1;
 const INS = 2;
 const CONTEXT = 3;
+
+/** The Myers forward search, compiled from the WAT source in the build notes (582 bytes). */
+const WASM_B64 =
+  'AGFzbQEAAAABCgFgBX9/f39/AX8DAgEABQMBAEAHDwIDbWVtAgAFbXllcnMAAAqVBAGSBAETf0EAIQdBACEIAkADQCAHIAFPDQEgCCADTw0BIAAgB0ECdGooAgAgAiAIQQJ0aigCAEcNASAHQQFqIQcgCEEBaiEIDAALCyAEIAdBAWo2AgAgByABRiAIIANGcQRAQQAPC0EBIQUCQANAIAVBgMAASwRAQX8PCyAFQQFqIAVBAWpsIRQ/AEGAgARsIARrQQRuIRUgFCAVSwRAIBQgFWtBBGxB//8DakGAgARuQcAAaiEWIBZAAEEASARAQX8PCwsgBSAFbCERIAVBAWsgBUEBa2whEiAFQQJsQQJrIRNBACAFayEGQQAhFwJAA0AgFyELQQAhDCAGIAVqIBNMBEAgBCASIAYgBWpqQQJ0aigCACEMC0F/IQkgC0EARyAMQQBHcgRAIAtBAWshDSAMQQFrIQ4gC0EARyANIAFIcSEPIAxBAEcgDiAGa0EBayADSHEhECAPIBByBEAgDyAQRSANQQFqIA5OcnEEQCANQQFqIQkFIA4hCQsgCSAGayEKAkADQCAJIAFPDQEgCiADTw0BIAAgCUECdGooAgAgAiAKQQJ0aigCAEcNASAJQQFqIQkgCkEBaiEKDAALCwsLIAQgESAGIAVqakECdGogCUEBajYCACAJIAFGIAkgBmsgA0ZxBEAgBQ8LIAZBAmohBiAMIRcgBiAFTA0ACwsgBUEBaiEFIAUgASADakwNAAsLQX8L';
+
+let WASM_MODULE = null;
+try {
+  WASM_MODULE = new WebAssembly.Module(Buffer.from(WASM_B64, 'base64'));
+} catch {
+  WASM_MODULE = null;
+}
 
 /** A text's lines, each with its "\n" (the last one without, when the text does not end in one). */
 function splitLines(text) {
@@ -50,26 +68,19 @@ function written(op, line) {
 }
 
 /**
- * The runs of the edit script of A[pa..pa+n) into B[pb..pb+m): [kind, count]
- * triples in order, kind one of KEEP/DEL/INS. Positions below are counts
- * of lines consumed (x old, y new); a diagonal is k = x - y.
+ * The JavaScript forward search: { V, D } where V is one flat Int32Array
+ * holding every row (row d at d*d, slot k+d, storing x+1, 0 when no path
+ * reaches that diagonal) and D the edit distance. The same rule as the
+ * WebAssembly search, used when WebAssembly cannot run.
  */
-function myersRuns(A, pa, n, B, pb, m) {
-  // d = 0: the snake from (0, 0).
+function forwardJS(A, pa, n, B, pb, m) {
   let x = 0;
   let y = 0;
   while (x < n && y < m && A[pa + x] === B[pb + y]) { x++; y++; }
-  if (x === n && y === m) return [[KEEP, x]];
-  // V is one flat Int32Array holding every row: row d starts at d*d and
-  // holds 2d+1 entries, V[d*d + k+d] being the x (old lines consumed) the
-  // furthest path on diagonal k reaches after its snake at d edits, stored
-  // as x+1 (0 when no path reaches that diagonal). It starts small and
-  // doubles, so a case only pays for the rows it actually needs.
   let cap = 1 << 20;
   let V = new Int32Array(cap);
   V[0] = x + 1;
-  let D = -1;
-  const kend = n - m;
+  if (x === n && y === m) return { V, D: 0 };
   for (let d = 1; d <= n + m; d++) {
     const need = (d + 1) * (d + 1);
     if (need > cap) {
@@ -82,8 +93,6 @@ function myersRuns(A, pa, n, B, pb, m) {
     const pbase = (d - 1) * (d - 1);
     const pLast = 2 * d - 2;
     for (let k = -d; k <= d; k += 2) {
-      // Deletion candidate: previous diagonal k-1, at index (k-1)+(d-1) = k+d-2.
-      // Insertion candidate: previous diagonal k+1, at index (k+1)+(d-1) = k+d.
       const ri = k + d - 2;
       const ai = k + d;
       const remS = ri >= 0 ? V[pbase + ri] : 0;
@@ -93,29 +102,51 @@ function myersRuns(A, pa, n, B, pb, m) {
         const rem = remS - 1;
         const add = addS - 1;
         const canRemove = remS !== 0 && rem < n;
-        // The insertion consumes new line add-k-1 (the add path's next new
-        // line), so it needs add-k-1 < m.
         const canAdd = addS !== 0 && add - k - 1 < m;
         if (canRemove || canAdd) {
-          // Deletion when its resulting x is further, and on a tie.
           nx = canRemove && (!canAdd || rem + 1 >= add) ? rem + 1 : add;
           let ny = nx - k;
           while (nx < n && ny < m && A[pa + nx] === B[pb + ny]) { nx++; ny++; }
         }
       }
       V[base + k + d] = nx + 1;
-      if (nx === n && nx - k === m) { D = d; break; }
+      if (nx === n && nx - k === m) return { V, D: d };
     }
-    if (D >= 0) break;
   }
-  if (D < 0) throw new Error('makefun-diff: the search ended without reaching both ends');
-  // Backtrack through the rows with the same tie-break, recovering the
-  // script the forward search defined. ops collects single steps in
-  // reverse order (a KEEP step carries its run length).
+  throw new Error('makefun-diff: the search ended without reaching both ends');
+}
+
+/**
+ * The WebAssembly forward search: { V, D } where V is an Int32Array view
+ * of the instance's memory holding the rows, or null when it cannot run.
+ * A fresh instance (fresh memory) is built for every call.
+ */
+function forwardWasm(A, pa, n, B, pb, m) {
+  if (WASM_MODULE === null) return null;
+  const inst = new WebAssembly.Instance(WASM_MODULE);
+  const mem = inst.exports.mem;
+  const myers = inst.exports.myers;
+  const view = new Int32Array(mem.buffer);
+  view.set(A.subarray(pa, pa + n), 0);
+  view.set(B.subarray(pb, pb + m), n);
+  const vOff = (n + m) * 4;
+  const D = myers(0, n, n * 4, m, vOff);
+  if (D < 0) return null;
+  const V = new Int32Array(mem.buffer, vOff, (D + 1) * (D + 1));
+  return { V, D };
+}
+
+/**
+ * Backtrack through the rows with the same tie-break, recovering the
+ * script the forward search defined, as [kind, count] runs in order.
+ * V is any Int32Array holding the rows (row d at d*d, slot k+d, x+1).
+ * Positions are counts of lines consumed; a diagonal is k = x - y.
+ */
+function backtrackRuns(V, n, m, D) {
   const ops = [];
-  x = n;
-  y = m;
-  let k = kend;
+  let x = n;
+  let y = m;
+  let k = n - m;
   for (let d = D; d >= 1; d--) {
     const pbase = (d - 1) * (d - 1);
     const pLast = 2 * d - 2;
@@ -164,6 +195,18 @@ function myersRuns(A, pa, n, B, pb, m) {
     else runs.push([op[0], op[1]]);
   }
   return runs;
+}
+
+/** The runs of the edit script of A[pa..pa+n) into B[pb..pb+m). */
+function myersRuns(A, pa, n, B, pb, m) {
+  let fwd = null;
+  try {
+    fwd = forwardWasm(A, pa, n, B, pb, m);
+  } catch {
+    fwd = null;
+  }
+  if (fwd === null) fwd = forwardJS(A, pa, n, B, pb, m);
+  return backtrackRuns(fwd.V, n, m, fwd.D);
 }
 
 /** makefun-diff 1.0.0's answer for one case's input. */

@@ -35,12 +35,19 @@ following the reference rule exactly:
 
 - Every distinct line is interned to a small integer id once, so every later
   line comparison is one integer compare.
-- The Myers search records one row per edit distance in a single flat
-  `Int32Array` that starts small and doubles as rows need it, so a case only
-  pays for the rows it actually uses, then backtracks through those rows
-  with the same tie-break to recover the one script the spec defines.
+- The Myers forward search runs in WebAssembly (compiled from the WAT source
+  kept with the build notes): it records one row per edit distance in a
+  single flat array and grows its own memory as rows need it, with each
+  diagonal's deletion candidate carried forward from the previous step
+  instead of loaded twice.
+- The backtrack through those rows, with the same tie-break, runs in
+  JavaScript and recovers the one script the spec defines.
+- If WebAssembly is ever unavailable, or its search reports it cannot run,
+  a JavaScript forward search with the same rule takes over, so the answer
+  never depends on which engine ran.
 - Nothing is cached from one case to the next: every map, array and buffer
-  is built fresh inside `run()`.
+  is built fresh inside `run()`, and each case gets a fresh WebAssembly
+  instance with fresh memory.
 
 `main.ts` is the harness driver: it reads every case from `/input/cases.json`,
 answers each one alone with `run()` from `solve.js`, and writes
